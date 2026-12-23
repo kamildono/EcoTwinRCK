@@ -45,7 +45,38 @@
     </div>
   </div>
 
-  <div class="panel" style="padding: 14px;">
+  <!-- НОВЫЙ БЛОК: Граф потоков -->
+  <div class="panel" id="graphPanel" style="display:none;">
+    <div class="chart-title">5. Граф потоков — посты как узлы</div>
+    <div class="chart-sub">
+      Узел = пост. <b>Вес узла = цикл (сек)</b> = Σ(std_duration_sec + downtime_sec).
+      Ребро = передача, подпись = НЗП в тысячах ₽. Красный = цикл больше порога.
+    </div>
+    <div class="scenario-bar" style="display:flex;margin-bottom:10px;">
+      <label style="flex-direction:row;align-items:center;gap:6px;">
+        <span>Сценарий:</span>
+        <select id="graphScenarioSelect" onchange="onGraphScenarioChange()"></select>
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:6px;">
+        <span>Порог узкого места (сек):</span>
+        <input type="number" id="graphThreshold" value="105" min="0" step="5"
+               oninput="renderGraphPanel()" style="width:100px;" />
+      </label>
+      <span id="graphScenarioInfo" style="color:var(--muted);"></span>
+    </div>
+    <div id="graphContainer" style="overflow:auto;background:#fafbfc;border:1px solid var(--border);border-radius:8px;padding:8px;">
+      <svg id="graphSvg" style="width:100%;height:auto;display:block;min-width:520px;"></svg>
+    </div>
+    <div class="mnemo-legend">
+      <span><span class="swatch" style="border-color:#64748b;background:#ffffff"></span>ОК (цикл ≤ порога)</span>
+      <span><span class="swatch" style="border-color:#dc2626;background:#fef2f2"></span>Узкое место (цикл &gt; порога)</span>
+      <span><span class="swatch" style="border-color:#d97706;background:#fffbeb"></span>Недогруз (&lt; 60% порога)</span>
+      <span>🔵 S = старт (WH)</span>
+      <span>🟢 C = финиш (CLIENT)</span>
+    </div>
+  </div>
+
+  <div class="panel" id="spaghettiPanel" style="padding: 14px;">
     <div class="chart-title">4. Диаграмма спагетти — 2D-поток по цеху</div>
     <div class="chart-sub">
       <b>⇄</b> свап по потоку, <b>↔ ↕</b> свап по сетке,

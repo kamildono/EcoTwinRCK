@@ -85,7 +85,8 @@ function migratePage(p) {
                 return t;
             })(),
             scenarios: filterScenarios(p.importedSnapshot.scenarios || [])
-        } : null
+        } : null,
+        graph: p.graph || null
     };
 }
 function makeNewPage(title, seedBlocks = DEFAULT_BLOCKS) {
@@ -95,6 +96,7 @@ function makeNewPage(title, seedBlocks = DEFAULT_BLOCKS) {
         blocks: seedBlocks.map(migrateBlock),
         tariffs: { ...DEFAULTS },
         scenarios: [], scenarioIdx: 0,
+        graph: null,
         importedSnapshot: null
     };
 }
@@ -113,6 +115,7 @@ function saveState() {
                     title: p.title, processName: p.processName, productName: p.productName,
                     blocks: p.blocks, tariffs: p.tariffs,
                     scenarios: p.scenarios, scenarioIdx: p.scenarioIdx,
+                    graph: p.graph || null,
                     importedSnapshot: p.importedSnapshot
                 })),
                 currentPageIdx
@@ -572,6 +575,10 @@ function assignPositions(list) {
 async function importWorkbook(wb) {
     const chips = [];
     let process = null, resources = null, scenariosRaw = [], workstations = null, edges = null;
+    const graphData = {
+        processes: [], workstations: [], operations: [], edges: [],
+        layout: [], routes: [], scenarios: [], losses: [], bom: [], resources: []
+    };
 
     for (const sheetName of wb.SheetNames) {
         const ws = wb.Sheets[sheetName];
@@ -580,6 +587,14 @@ async function importWorkbook(wb) {
             chips.push(`<span class="chip warn">${escapeHtml(sheetName)}: пусто</span>`);
             continue;
         }
+
+        // НОВОЕ: собираем все секции листа для графа
+        const sections = parseSheetSections(rawRows);
+        for (const sec of sections) {
+            const t = classifySection(sec.headers);
+            if (t !== "unknown") graphData[t].push(...sec.rows);
+        }
+
         const hIdx = findHeaderRow(rawRows);
         if (hIdx < 0) {
             chips.push(`<span class="chip warn">${escapeHtml(sheetName)}: не найдена шапка</span>`);
@@ -651,6 +666,18 @@ async function importWorkbook(wb) {
         }
     }
 
+    // НОВОЕ: строим графы по всем сценариям
+    if (graphData.scenarios.length && (graphData.edges.length || graphData.operations.length)) {
+        const graph = buildAllScenarioGraphs(graphData);
+        if (graph) {
+            pages[currentPageIdx].graph = graph;
+            const totalNodes = graph.scenarios.reduce((a, s) => a + s.nodes.length, 0);
+            const totalEdges = graph.scenarios.reduce((a, s) => a + s.edges.length, 0);
+            chips.push(`<span class="chip">граф: ${graph.scenarios.length} сцен. · ${totalNodes} узлов · ${totalEdges} рёбер</span>`);
+            applied++;
+        }
+    }
+
     setSummary(chips);
     setStatus(applied > 0 ? `Импортировано сущностей: ${applied}` : "Нечего применять",
         applied > 0 ? "ok" : "err");
@@ -666,7 +693,8 @@ async function importWorkbook(wb) {
             scenarioIdx: p.scenarioIdx || 0,
             processName: p.processName,
             productName: p.productName,
-            title: p.title
+            title: p.title,
+            graph: p.graph ? JSON.parse(JSON.stringify(p.graph)) : null
         };
         updateResetBtnLabel();
         renderPageContext();
@@ -788,6 +816,7 @@ function resetCurrent() {
             else el.value = p.tariffs[id];
         });
         loadedScenarios = p.scenarios;
+        p.graph = p.importedSnapshot.graph ? JSON.parse(JSON.stringify(p.importedSnapshot.graph)) : null;
         const sel = document.getElementById("scenarioSelect");
         const bar = document.getElementById("scenarioBar");
         if (loadedScenarios.length) {
@@ -819,6 +848,7 @@ function resetCurrent() {
         });
         loadedScenarios = [];
         document.getElementById("scenarioBar").style.display = "none";
+        p.graph = null;
         setStatus("Сброс текущей страницы к исходным значениям.", "ok");
     }
     setSummary([]);
@@ -1306,6 +1336,7 @@ function render() {
 
     renderCharts(m);
     renderSpaghetti2D(m);
+    renderGraphPanel();   // NEW
     const badge = document.querySelector(`.page-tab.active .page-tab-badge`);
     if (badge) badge.textContent = `${blocks.length} п.`;
     updateResetBtnLabel();
@@ -1343,3 +1374,567 @@ if (!loadState()) {
 }
 applyPageToDom(currentPageIdx);
 __skipNextSave = false;
+
+/* ============================================================
+   ГРАФ ПОТОКОВ — минималистичная версия
+   Узел = круг с ID (P01, WH, CLIENT), под кругом — цикл в сек.
+   Ребро = стрелка с весом (WIP, тыс. ₽) по центру.
+   ============================================================ */
+
+const SECTION_HEADER_KEYS = [
+    "source_station_id", "target_station_id",
+    "from_station_id", "to_station_id",
+    "op_id", "std_duration_sec", "eff_cycle_sec", "downtime_sec",
+    "station_id", "station_name", "operators_count",
+    "scenario_id", "scenario_name", "scenario_type", "status",
+    "x_m", "y_m", "length_m", "width_m",
+    "step_no", "transfer_type", "trips_per_shift",
+    "process_code", "resource_code", "bom_code", "loss_type",
+    "planned_takt_sec", "target_output_units", "shift_duration_sec",
+    "wip_value_k_rub", "batch_size", "transfer_delay_sec"
+];
+
+// Все строки-шапки на листе. Порог 2 (а не 3!) — иначе 5А scenarios не ловится.
+function parseSheetSections(rawRows) {
+    const headerIdxs = [];
+    for (let i = 0; i < rawRows.length; i++) {
+        const row = rawRows[i];
+        if (!row || !row.length) continue;
+        const cells = row.map(c => String(c ?? "").trim().toLowerCase());
+        let matches = 0;
+        for (const key of SECTION_HEADER_KEYS) {
+            if (cells.some(c => c === key)) matches++;
+        }
+        if (matches >= 2) headerIdxs.push(i);
+    }
+    const sections = [];
+    for (let k = 0; k < headerIdxs.length; k++) {
+        const hi = headerIdxs[k];
+        const nextHi = (k + 1 < headerIdxs.length) ? headerIdxs[k + 1] : rawRows.length;
+        const headers = rawRows[hi].map(h => String(h ?? "").trim());
+        const rows = [];
+        for (let i = hi + 1; i < nextHi; i++) {
+            const r = rawRows[i];
+            if (!r) continue;
+            const obj = {};
+            headers.forEach((h, idx) => { if (h) obj[h] = r[idx] ?? ""; });
+            if (Object.values(obj).some(v => v !== "" && v != null)) rows.push(obj);
+        }
+        if (rows.length) sections.push({ headers, rows });
+    }
+    return sections;
+}
+
+function classifySection(headers) {
+    const h = headers.map(x => String(x || "").toLowerCase().trim());
+    const has = (k) => h.includes(k);
+    if (has("source_station_id") && has("target_station_id")) return "edges";
+    if (has("op_id") && (has("std_duration_sec") || has("eff_cycle_sec"))) return "operations";
+    if (has("process_code")) return "processes";
+    if (has("resource_code")) return "resources";
+    if (has("bom_code")) return "bom";
+    if (has("loss_type")) return "losses";
+    if (has("scenario_id") && has("scenario_type")) return "scenarios";
+    if (has("x_m") && has("y_m")) return "layout";
+    if (has("step_no") && (has("from_station_id") || has("from_station"))) return "routes";
+    if (has("station_id") && has("station_name") && (has("operators_count") || has("operators"))) return "workstations";
+    return "unknown";
+}
+
+function buildGraphForScenario(graphData, scenario) {
+    const scenarioId = String(scenario.scenario_id || "").trim();
+    const type = String(scenario.scenario_type || "").trim().toLowerCase();
+    const status = String(scenario.status || "").trim().toLowerCase();
+
+    const filterByScenario = (arr) => (arr || []).filter(r =>
+        String(r.scenario_id || "").trim() === scenarioId);
+
+    const workstations = filterByScenario(graphData.workstations);
+    const operations   = filterByScenario(graphData.operations);
+    const edgesRaw     = filterByScenario(graphData.edges);
+    const layout       = filterByScenario(graphData.layout);
+    const routes       = filterByScenario(graphData.routes);
+
+    const nodeMap = new Map();
+
+    function ensureNode(id, defaults = {}) {
+        const key = String(id || "").trim().toUpperCase();
+        if (!key) return null;
+        if (!nodeMap.has(key)) {
+            nodeMap.set(key, {
+                id: key,
+                name: defaults.name || key,
+                cycle: 0, x: null, y: null,
+                kind: defaults.kind || "post",
+                opsCount: 0
+            });
+        } else {
+            const n = nodeMap.get(key);
+            if (defaults.name && n.name === key && String(defaults.name).trim() !== key) {
+                n.name = defaults.name;
+            }
+            if (defaults.kind && n.kind === "post" && defaults.kind !== "post") {
+                n.kind = defaults.kind;
+            }
+        }
+        return nodeMap.get(key);
+    }
+
+    // 1. Workstations → узлы
+    workstations.forEach(w => ensureNode(w.station_id, { name: w.station_name }));
+
+    // 2. Layout → координаты (numOrNull: "" → null, а не 0)
+    layout.forEach(l => {
+        const n = ensureNode(l.station_id, { name: l.station_name });
+        if (!n) return;
+        const x = numOrNull(l.x_m);
+        const y = numOrNull(l.y_m);
+        if (x !== null) n.x = x;
+        if (y !== null) n.y = y;
+    });
+
+    // 3. Узлы из концов рёбер (routes и process_edges)
+    routes.forEach(r => {
+        ensureNode(r.from_station_id);
+        ensureNode(r.to_station_id);
+    });
+    edgesRaw.forEach(e => {
+        ensureNode(e.source_station_id);
+        ensureNode(e.target_station_id);
+    });
+
+    // 4. Operations → вес узла (цикл = Σ(std + downtime))
+    operations.forEach(op => {
+        const sid = String(op.station_id || "").trim();
+        if (!sid) return;
+        const n = ensureNode(sid, { name: sid });
+        if (!n) return;
+        const std = parseNumberClean(op.std_duration_sec, 0);
+        const dt  = parseNumberClean(op.downtime_sec, 0);
+        n.cycle += std + dt;
+        n.opsCount += 1;
+    });
+
+    // 5. Терминальные узлы
+    nodeMap.forEach(n => {
+        const up = n.id.toUpperCase();
+        if (up === "WH" || up === "СКЛАД") { n.kind = "source"; n.cycle = 0; }
+        if (up === "CLIENT" || up === "КЛИЕНТ") { n.kind = "sink"; n.cycle = 0; }
+    });
+
+    // 6. Рёбра: приоритет routes (spaghetti_routes) → process_edges → fallback
+    let graphEdges = [];
+
+    if (routes.length) {
+        const map = new Map();
+        routes.forEach(r => {
+            const from = String(r.from_station_id || "").trim().toUpperCase();
+            const to   = String(r.to_station_id   || "").trim().toUpperCase();
+            if (!from || !to) return;
+
+            // euclid_dist_m может быть формулой и не вычислиться — пробуем координаты
+            let dist = parseNumberClean(r.euclid_dist_m, 0);
+            if (!(dist > 0)) {
+                const x1 = numOrNull(r.x1_m), y1 = numOrNull(r.y1_m);
+                const x2 = numOrNull(r.x2_m), y2 = numOrNull(r.y2_m);
+                if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
+                    dist = Math.hypot(x2 - x1, y2 - y1);
+                }
+            }
+            const time = parseNumberClean(r.travel_time_sec, 0);
+            const totalDist = parseNumberClean(r.total_dist_m, 0);
+            const trips = parseNumberClean(r.trips_per_shift, 0);
+            const mode = String(r.transfer_type || "").trim();
+
+            const key = from + "|" + to;
+            if (!map.has(key)) {
+                const weight = dist > 0 ? dist : (time > 0 ? time : 0);
+                const unit = dist > 0 ? "м" : (time > 0 ? "с" : "");
+                map.set(key, { from, to, weight, unit, dist, time, totalDist, trips, mode });
+            } else {
+                const cur = map.get(key);
+                cur.dist += dist;
+                cur.time += time;
+                cur.totalDist += totalDist;
+                cur.trips += trips;
+                if (cur.weight === 0 && dist > 0) { cur.weight = dist; cur.unit = "м"; }
+                else if (cur.weight === 0 && time > 0) { cur.weight = time; cur.unit = "с"; }
+            }
+        });
+        graphEdges = Array.from(map.values());
+    } else if (edgesRaw.length) {
+        graphEdges = edgesRaw.map(e => ({
+            from: String(e.source_station_id || "").trim().toUpperCase(),
+            to:   String(e.target_station_id || "").trim().toUpperCase(),
+            weight: parseNumberClean(e.wip_value_k_rub, 0),
+            unit: "к",
+            mode: String(e.transfer_mode || "").trim()
+        })).filter(e => e.from && e.to);
+    } else if (operations.length) {
+        // Fallback: линейная цепочка по seq_order
+        const opsByStation = new Map();
+        operations.forEach(op => {
+            const sid = String(op.station_id || "").trim().toUpperCase();
+            if (!sid) return;
+            if (!opsByStation.has(sid)) opsByStation.set(sid, []);
+            opsByStation.get(sid).push(op);
+        });
+        const chain = [];
+        opsByStation.forEach((ops, sid) => {
+            const minSeq = Math.min(...ops.map(o => parseNumberClean(o.seq_order, 999)));
+            chain.push({ sid, minSeq });
+        });
+        chain.sort((a, b) => a.minSeq - b.minSeq);
+        const ordered = chain.map(c => c.sid);
+        if (ordered.length) {
+            ensureNode("WH", { name: "Склад", kind: "source" });
+            ensureNode("CLIENT", { name: "Клиент", kind: "sink" });
+            ordered.forEach(sid => ensureNode(sid, { name: sid }));
+            graphEdges.push({ from: "WH", to: ordered[0], weight: 0, unit: "", mode: "" });
+            for (let i = 0; i < ordered.length - 1; i++) {
+                graphEdges.push({ from: ordered[i], to: ordered[i + 1], weight: 0, unit: "", mode: "" });
+            }
+            graphEdges.push({ from: ordered[ordered.length - 1], to: "CLIENT", weight: 0, unit: "", mode: "" });
+        }
+    }
+
+    return {
+        id: scenarioId,
+        name: scenario.scenario_name || scenarioId,
+        type, status,
+        nodes: Array.from(nodeMap.values()),
+        edges: graphEdges
+    };
+}
+
+function buildAllScenarioGraphs(graphData) {
+    const list = graphData.scenarios || [];
+    if (!list.length) return null;
+    const scenarios = [];
+    for (const sc of list) {
+        const g = buildGraphForScenario(graphData, sc);
+        if (g && g.nodes.length) scenarios.push(g);
+    }
+    if (!scenarios.length) return null;
+    let activeIdx = scenarios.findIndex(s => s.status === "approved");
+    if (activeIdx < 0) activeIdx = scenarios.findIndex(s => s.type === "to_be");
+    if (activeIdx < 0) activeIdx = 0;
+    return { scenarios, activeIdx };
+}
+
+/* ===================== Отрисовка минималистичного графа ===================== */
+
+function onGraphScenarioChange() {
+    const page = pages[currentPageIdx];
+    if (!page || !page.graph) return;
+    const sel = document.getElementById("graphScenarioSelect");
+    if (!sel) return;
+    page.graph.activeIdx = Number(sel.value) || 0;
+    renderGraphPanel();
+}
+
+function renderGraph(scenario, threshold, underloadPct) {
+    const svg = document.getElementById("graphSvg");
+    if (!svg) return;
+
+    const nodes = (scenario.nodes || []).map(n => ({ ...n }));
+    const edges = (scenario.edges || []).map(e => ({ ...e }));
+    if (!nodes.length) { svg.innerHTML = ""; return; }
+
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const validEdges = edges.filter(e =>
+        nodeById.has(e.from) && nodeById.has(e.to) && e.from !== e.to);
+
+    /* ---------- 1. Послойная раскладка (longest path от истоков) ---------- */
+    const outAdj = new Map(nodes.map(n => [n.id, []]));
+    const inDeg = new Map(nodes.map(n => [n.id, 0]));
+    validEdges.forEach(e => {
+        outAdj.get(e.from).push(e.to);
+        inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1);
+    });
+
+    const layer = new Map();
+    const indegTmp = new Map(inDeg);
+    const queue = [];
+    const enqueued = new Set();
+
+    nodes.forEach(n => {
+        if ((indegTmp.get(n.id) || 0) === 0) {
+            layer.set(n.id, 0);
+            queue.push(n.id);
+            enqueued.add(n.id);
+        }
+    });
+
+    // Если цикл / нет истоков — стартуем с первого
+    if (!queue.length) {
+        layer.set(nodes[0].id, 0);
+        queue.push(nodes[0].id);
+        enqueued.add(nodes[0].id);
+    }
+
+    let qHead = 0;
+    while (qHead < queue.length) {
+        const u = queue[qHead++];
+        const lu = layer.get(u) || 0;
+        for (const v of outAdj.get(u)) {
+            layer.set(v, Math.max(layer.get(v) ?? 0, lu + 1));
+            indegTmp.set(v, (indegTmp.get(v) || 0) - 1);
+            if (indegTmp.get(v) <= 0 && !enqueued.has(v)) {
+                queue.push(v);
+                enqueued.add(v);
+            }
+        }
+    }
+
+    // Непосещённые (циклы) — в конец
+    let maxLayer = -1;
+    layer.forEach(l => { if (l > maxLayer) maxLayer = l; });
+    nodes.forEach(n => {
+        if (!layer.has(n.id)) {
+            maxLayer++;
+            layer.set(n.id, maxLayer);
+        }
+    });
+
+    // Группировка по слоям
+    const layersMap = new Map();
+    nodes.forEach(n => {
+        const l = layer.get(n.id);
+        if (!layersMap.has(l)) layersMap.set(l, []);
+        layersMap.get(l).push(n);
+    });
+    const layerKeys = Array.from(layersMap.keys()).sort((a, b) => a - b);
+
+    // Упорядочивание внутри слоя (по ID), + один проход barycenter
+    layerKeys.forEach(l => layersMap.get(l).sort((a, b) => String(a.id).localeCompare(String(b.id))));
+    const posIndex = new Map();
+    layerKeys.forEach(l => layersMap.get(l).forEach((n, i) => posIndex.set(n.id, i)));
+
+    layerKeys.slice(1).forEach(l => {
+        layersMap.get(l).forEach(n => {
+            const preds = validEdges.filter(e => e.to === n.id)
+                .map(e => posIndex.get(e.from))
+                .filter(v => v !== undefined);
+            n._bary = preds.length ? preds.reduce((a, b) => a + b, 0) / preds.length : posIndex.get(n.id) || 0;
+        });
+        layersMap.get(l).sort((a, b) => a._bary - b._bary);
+        layersMap.get(l).forEach((n, i) => posIndex.set(n.id, i));
+    });
+
+    /* ---------- 2. Координаты: X = слой, Y = позиция в слое ---------- */
+    const R = 28;
+    const X_STEP = 165;
+    const Y_STEP = 115;
+    const PAD = 65;
+
+    let minY = Infinity, maxY = -Infinity;
+    layerKeys.forEach(l => {
+        const arr = layersMap.get(l);
+        const count = arr.length;
+        arr.forEach((n, i) => {
+            n.x = l * X_STEP;
+            n.y = (i - (count - 1) / 2) * Y_STEP;
+            if (n.y < minY) minY = n.y;
+            if (n.y > maxY) maxY = n.y;
+        });
+    });
+    if (!Number.isFinite(minY)) { minY = 0; maxY = 0; }
+
+    const maxL = Math.max(...layerKeys);
+    const W = Math.max(700, maxL * X_STEP + 2 * PAD + 40);
+    const H = Math.max(380, maxY - minY + 2 * PAD);
+
+    const offsetX = PAD + 20;
+    const offsetY = PAD - minY;
+
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+    const toSvg = (n) => ({
+        x: offsetX + n.x,
+        y: offsetY + n.y
+    });
+
+    /* ---------- 3. Статусы ---------- */
+    function nodeStatus(n) {
+        if (n.kind === "source" || n.kind === "sink") return "ok";
+        if (n.cycle > threshold) return "bottleneck";
+        if (n.cycle > 0 && n.cycle < threshold * (underloadPct / 100)) return "structural";
+        return "ok";
+    }
+    const CFG = {
+        bottleneck: { border: '#dc2626', bg: '#fee2e2', text: '#b91c1c' },
+        structural: { border: '#d97706', bg: '#fef3c7', text: '#b45309' },
+        ok:         { border: '#64748b', bg: '#f1f5f9', text: '#0f172a' }
+    };
+
+    /* ---------- 4. Отрисовка рёбер (дуги + веер из одного узла) ---------- */
+    let out = `<defs>
+      <marker id="garr" viewBox="0 0 10 10" refX="8.5" refY="5"
+              markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+      </marker>
+    </defs>`;
+
+    const outCount = new Map(), inCount = new Map();
+    validEdges.forEach(e => {
+        outCount.set(e.from, (outCount.get(e.from) || 0) + 1);
+        inCount.set(e.to, (inCount.get(e.to) || 0) + 1);
+    });
+    const outSeen = new Map(), inSeen = new Map();
+    let longEdgeIdx = 0;
+
+    validEdges.forEach(e => {
+        const a = nodeById.get(e.from);
+        const b = nodeById.get(e.to);
+        const pa = toSvg(a), pb = toSvg(b);
+
+        const dx0 = pb.x - pa.x, dy0 = pb.y - pa.y;
+        const dist0 = Math.hypot(dx0, dy0) || 1;
+        const baseAng = Math.atan2(dy0, dx0);
+
+        // Веер: если из узла >1 рёбер — раздвигаем точки старта/финиша
+        const oc = outCount.get(e.from) || 1;
+        const oi = outSeen.get(e.from) || 0;
+        outSeen.set(e.from, oi + 1);
+        const fanOut = oc > 1 ? (oi - (oc - 1) / 2) * 0.45 : 0; // радианы
+
+        const ic = inCount.get(e.to) || 1;
+        const ii = inSeen.get(e.to) || 0;
+        inSeen.set(e.to, ii + 1);
+        const fanIn = ic > 1 ? (ii - (ic - 1) / 2) * 0.45 : 0;
+
+        const angOut = baseAng + fanOut;
+        const angIn = baseAng + Math.PI + fanIn;
+
+        const x1 = pa.x + Math.cos(angOut) * (R + 4);
+        const y1 = pa.y + Math.sin(angOut) * (R + 4);
+        const x2 = pb.x + Math.cos(angIn) * (R + 6);
+        const y2 = pb.y + Math.sin(angIn) * (R + 6);
+
+        const span = (layer.get(e.to) ?? 0) - (layer.get(e.from) ?? 0);
+
+        // Дуга для «длинных» рёбер, перепрыгивающих через слой
+        let arch = 0;
+        if (span > 1) {
+            const mag = 32 + (span - 1) * 38;
+            const sign = (longEdgeIdx % 2 === 0) ? -1 : 1;
+            arch = mag * sign;
+            longEdgeIdx++;
+        }
+
+        const cx1 = x1 + (x2 - x1) * 0.35;
+        const cy1 = y1 + (y2 - y1) * 0.1 + arch;
+        const cx2 = x1 + (x2 - x1) * 0.65;
+        const cy2 = y1 + (y2 - y1) * 0.1 + arch;
+
+        const mx = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
+        const my = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
+
+        const w = (e.weight !== undefined ? e.weight : (e.wip || 0)) || 0;
+        const unit = e.unit || (e.wip ? "к" : "");
+        const suffix = unit ? (unit === "к" ? "к" : " " + unit) : "";
+
+        const edgeTitle = `${e.from} → ${e.to}` +
+            (e.mode ? ` · ${e.mode}` : "") +
+            (w > 0 ? ` · ${w}${suffix}` : "");
+
+        out += `<g>
+          <title>${escapeHtml(edgeTitle)}</title>
+          <path d="M ${x1.toFixed(1)} ${y1.toFixed(1)}
+                   C ${cx1.toFixed(1)} ${cy1.toFixed(1)},
+                     ${cx2.toFixed(1)} ${cy2.toFixed(1)},
+                     ${x2.toFixed(1)} ${y2.toFixed(1)}"
+                fill="none" stroke="#64748b" stroke-width="1.8"
+                marker-end="url(#garr)"/>
+        </g>`;
+
+        if (w > 0) {
+            const label = w >= 10 ? w.toFixed(0) : w.toFixed(1);
+            out += `<g>
+              <rect x="${(mx - 22).toFixed(1)}" y="${(my - 9).toFixed(1)}"
+                    width="44" height="18" rx="9"
+                    fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+              <text x="${mx.toFixed(1)}" y="${(my + 4).toFixed(1)}"
+                    text-anchor="middle" font-size="11"
+                    fill="#334155" font-weight="600">${label}${suffix}</text>
+            </g>`;
+        }
+    });
+
+    /* ---------- 5. Отрисовка узлов (круги поверх) ---------- */
+    nodes.forEach(n => {
+        const status = nodeStatus(n);
+        const cfg = CFG[status];
+        const p = toSvg(n);
+
+        let label;
+        if (n.kind === "source") label = "WH";
+        else if (n.kind === "sink") label = "CLIENT";
+        else label = n.id;
+
+        let display = label;
+        if (display.length > 7) display = display.slice(0, 6) + "…";
+        const fontSize = display.length > 5 ? 10 : display.length > 3 ? 12 : 14;
+
+        const tooltip = `${n.id} — ${n.name}
+Цикл: ${n.cycle.toFixed(1)} с · Порог: ${threshold} с · Операций: ${n.opsCount}`;
+
+        out += `<g>
+          <title>${escapeHtml(tooltip)}</title>
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${R}"
+                  fill="${cfg.bg}" stroke="${cfg.border}" stroke-width="2.5"/>
+          <text x="${p.x.toFixed(1)}" y="${(p.y + fontSize * 0.35).toFixed(1)}"
+                text-anchor="middle" font-size="${fontSize}" font-weight="700"
+                fill="${cfg.text}">${escapeHtml(display)}</text>`;
+
+        if (n.kind === "post" && n.cycle > 0) {
+            out += `<text x="${p.x.toFixed(1)}" y="${(p.y + R + 14).toFixed(1)}"
+                    text-anchor="middle" font-size="10" fill="${cfg.border}"
+                    font-weight="600">${n.cycle.toFixed(0)} с</text>`;
+        }
+        out += `</g>`;
+    });
+
+    svg.innerHTML = out;
+}
+
+function renderGraphPanel() {
+    const panel = document.getElementById("graphPanel");
+    if (!panel) return;
+    const page = pages[currentPageIdx];
+    const graph = page && page.graph;
+
+    const spagPanel = document.getElementById("spaghettiPanel");
+    const hasGraph = !!(graph && graph.scenarios && graph.scenarios.length);
+
+    if (spagPanel) spagPanel.style.display = hasGraph ? "none" : "block";
+    if (!hasGraph) { panel.style.display = "none"; return; }
+    panel.style.display = "block";
+
+    const sel = document.getElementById("graphScenarioSelect");
+    if (sel) {
+        sel.innerHTML = graph.scenarios.map((s, i) => {
+            const typeLabel = { as_is: "As-Is", ideal: "Ideal", to_be: "To-Be" }[s.type] || "?";
+            return `<option value="${i}">${escapeHtml(s.name || s.id)} (${typeLabel})</option>`;
+        }).join("");
+        sel.value = String(graph.activeIdx || 0);
+    }
+
+    const active = graph.scenarios[graph.activeIdx || 0];
+    if (!active) return;
+
+    const thresholdEl = document.getElementById("graphThreshold");
+    const threshold = thresholdEl ? Math.max(0, Number(thresholdEl.value) || 0) : 105;
+    const underloadEl = document.getElementById("underloadThreshold");
+    const underloadPct = underloadEl ? (Number(underloadEl.value) || 60) : 60;
+
+    renderGraph(active, threshold, underloadPct);
+
+    const info = document.getElementById("graphScenarioInfo");
+    if (info) {
+        const typeLabel = { as_is: "As-Is", ideal: "Ideal", to_be: "To-Be" }[active.type] || "?";
+        info.textContent = `${active.id} · ${typeLabel} · ${active.status || ""}`;
+    }
+}
